@@ -1,30 +1,32 @@
 #include <iostream>
 #include <cstdlib>   // para datos al azar xd
+#include <cstdio>    // setvbuf
 #include <ctime>     // devolucion del tiempo
-#include <iomanip>   // setw para alinear el tablero con indices
 #include <limits>    // limpiar el buffer de cin en lecturas invalidas
 #include <string>    // prompts, nombres de partida y avisos
-#include <fstream>   // [NUEVO] guardar y cargar partidas en archivos
-#include <sstream>   // [NUEVO] armar los avisos de evolucion y los cuadros de la animacion
+#include <fstream>   // guardar y cargar partidas en archivos
+#include <sstream>   // armar los cuadros de pantalla y los avisos de evolucion
 
-// [NUEVO] Partes que dependen del sistema: pausas entre cuadros, detectar una tecla y
-//         activar los colores en la consola de Windows.
+// Partes que dependen del sistema: pausas, leer teclas sin Enter y activar los colores
+// en la consola de Windows.
 #ifdef _WIN32
   #define NOMINMAX             // evita que windows.h rompa numeric_limits<...>::max()
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>         // Sleep y modo de consola
-  #include <conio.h>           // _kbhit / _getch: detener la animacion con una tecla
+  #include <conio.h>           // _kbhit / _getch: leer teclas sin esperar Enter
   #ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
     #define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
   #endif
 #else
-  #include <unistd.h>          // usleep e isatty
+  #include <unistd.h>          // usleep, read, isatty
+  #include <termios.h>         // modo "crudo" de la terminal (teclas sin Enter)
+  #include <sys/select.h>      // saber si hay una tecla esperando
 #endif
 
 using namespace std;                 // Para escribir cout en vez de std::cout
 
 // ===========================================================================
-// [NUEVO] Constantes del juego
+// Constantes del juego
 // ===========================================================================
 const int MIN_TAM          = 3;      // Tamano minimo del tablero (filas y columnas)
 const int MAX_TAM          = 20;     // Tamano maximo del tablero
@@ -34,8 +36,8 @@ const int MAX_NIVEL        = 5;      // Nivel maximo de cada gen
 const int MAX_RANURAS      = 5;      // Cantidad de partidas que se pueden guardar
 
 // ===========================================================================
-// [NUEVO] Colores (codigos ANSI). Si la consola no los soporta, ansiActivo queda en false
-//         y todo se imprime en blanco y negro como antes.
+// Colores (codigos ANSI). Si la consola no los soporta, ansiActivo queda en false
+// y todo se imprime en blanco y negro.
 // ===========================================================================
 bool ansiActivo = false;
 
@@ -66,13 +68,13 @@ class Mundo
     int filas;                       // Numero de filas del tablero
     int columnas;                    // Numero de columnas del tablero
     int * celdas;                    // Puntero al arreglo dinamico: 0 = vacio, 1/2/3 = especie
-    int * edad;                      // [NUEVO] Edad de cada individuo (turnos que lleva vivo)
-    int turno;                       // [NUEVO] Turnos simulados hasta ahora
-    int bendicion;                   // [NUEVO] Turnos que le quedan a la bendicion (0 = sin bendicion)
-    int turnosVivos[ 4 ];            // [NUEVO] Turnos seguidos que lleva viva cada especie (1..3)
-    int genes[ 4 ][ 3 ];             // [NUEVO] Genes por especie: [0] resistencia, [1] fertilidad, [2] fuerza
+    int * edad;                      // Edad de cada individuo (turnos que lleva vivo)
+    int turno;                       // Turnos simulados hasta ahora
+    int bendicion;                   // Turnos que le quedan a la bendicion (0 = sin bendicion)
+    int turnosVivos[ 4 ];            // Turnos seguidos que lleva viva cada especie (1..3)
+    int genes[ 4 ][ 3 ];             // Genes por especie: [0] resistencia, [1] fertilidad, [2] fuerza
 
-    // [NUEVO] Nombre de cada gen (para los avisos de evolucion)
+    // Nombre de cada gen (para los avisos de evolucion)
     static const char * nombreGen( int g )
     {
       if( g == 0 )      return "resistencia (muere menos)";
@@ -80,9 +82,9 @@ class Mundo
       else              return "fuerza (gana mas combates)";
     }
 
-    // [NUEVO] Sube un nivel de un gen al azar de la especie. Devuelve el aviso (o "" si ya
-    //         tiene todos los genes al maximo). C es pacifista: no gana combates, asi que
-    //         su gen de fuerza no se puede mejorar.
+    // Sube un nivel de un gen al azar de la especie. Devuelve el aviso (o "" si ya
+    // tiene todos los genes al maximo). C es pacifista: no gana combates, asi que
+    // su gen de fuerza no se puede mejorar.
     string mutar( int especie )
     {
       int candidatos[ 3 ];
@@ -112,7 +114,7 @@ class Mundo
       filas = f;                     // Guarda las filas recibidas
       columnas = c;                  // Guarda las columnas recibidas
       celdas = new int[ filas * columnas ];    // Pide al heap filas*columnas enteros y guarda su direccion
-      edad   = new int[ filas * columnas ];    // [NUEVO] Un arreglo igual para las edades
+      edad   = new int[ filas * columnas ];    // Un arreglo igual para las edades
       for( int k = 0; k < filas * columnas; k++ )    // Recorre todas las posiciones del arreglo
       {
         celdas[ k ] = 0;             // Cada celda empieza vacia
@@ -142,32 +144,34 @@ class Mundo
     int obtenerCelda( int i, int j ) const    // const: promete no modificar el objeto
     { return celdas[ i * columnas + j ]; }    // Convierte (fila, columna) en una posicion del arreglo
 
-    // [MODIFICADO] Al poner o borrar un individuo su edad vuelve a 0
+    // [MODIFICADO] La edad solo vuelve a 0 si cambia la especie de la celda. Asi, pintar
+    //              encima de un individuo de la misma especie no lo "rejuvenece".
     void ponerCelda( int i, int j, int especie )
     {
-      celdas[ i * columnas + j ] = especie;   // Guarda la especie en esa posicion
-      edad[ i * columnas + j ] = 0;
+      int k = i * columnas + j;
+      if( celdas[ k ] != especie )
+        edad[ k ] = 0;
+      celdas[ k ] = especie;         // Guarda la especie en esa posicion
     }
 
-    // Prints the world on the screen
-    // Minuscula = joven, MAYUSCULA = adulto (edad >= EDAD_ADULTA)
-    // [MODIFICADO] Ahora el tablero se arma primero como texto (tablero) y despues se
-    //              imprime de una sola vez (mostrar). Asi la animacion puede dibujar cada
-    //              cuadro de golpe y no parpadea. Ademas cada especie sale con su color.
-    string tablero( bool conIndices = false ) const
+    // [NUEVO] Vacia todo el tablero (lo usa el editor con la tecla L)
+    void vaciar( )
+    {
+      for( int k = 0; k < filas * columnas; k++ )
+      {
+        celdas[ k ] = 0;
+        edad[ k ] = 0;
+      }
+    }
+
+    // [MODIFICADO] Arma el tablero como texto. Minuscula = joven, MAYUSCULA = adulto.
+    //              Si (ci, cj) es una celda valida, esa celda se marca como cursor
+    //              (video inverso; sin colores se marca con un '<').
+    string tablero( int ci = -1, int cj = -1 ) const
     {
       ostringstream s;
-      if( conIndices )                        // Encabezado con el numero de cada columna
-      {
-        s << "    ";                          // Hueco para la etiqueta de fila
-        for( int j = 0; j < columnas; j++ )
-          s << setw( 3 ) << j;
-        s << '\n';
-      }
       for( int i = 0; i < filas; i++ )        // Recorre las filas, de arriba hacia abajo
       {
-        if( conIndices )
-          s << setw( 4 ) << i;                // Etiqueta de la fila a la izquierda
         for( int j = 0; j < columnas; j++ )   // Recorre las columnas de esa fila
         {
           int valor = obtenerCelda( i, j );   // Lee que hay en la celda (i, j)
@@ -180,19 +184,21 @@ class Mundo
           else
             ch = (char)( 'a' + valor - 1 );   // Joven: a, b o c
           s << colorDe( valor, adulto );
-          if( conIndices )
-            s << setw( 3 ) << ch;             // Alineado con el encabezado
+          if( i == ci && j == cj )
+          {
+            if( ansiActivo )
+              s << "\033[7m" << ch << ' ';    // Cursor: letra y espacio en video inverso
+            else
+              s << ch << '<';
+          }
           else
-            s << ch << ' ';                   // Formato original: letra + espacio
+            s << ch << ' ';                   // Letra + espacio
           s << colorReset( );
         }
         s << '\n';                            // Al terminar la fila, salta de linea
       }
       return s.str( );
     }
-
-    void mostrar( bool conIndices = false ) const
-    { cout << tablero( conIndices ); }
 
     // Counts how many neighbors of a species are around cell (i, j)
     int contarVecinos( int i, int j, int especie ) const
@@ -215,7 +221,7 @@ class Mundo
       return cuenta;
     }
 
-    // [NUEVO] Cuantos individuos de una especie hay en el tablero
+    // Cuantos individuos de una especie hay en el tablero
     int contarEspecie( int especie ) const
     {
       int n = 0;
@@ -225,8 +231,30 @@ class Mundo
       return n;
     }
 
-    // [MODIFICADO] Probabilidad (en %) de morir de forma natural en un turno.
-    //              El gen de resistencia la baja, pero nunca por debajo de 1%.
+    // [NUEVO] Cuantas de las 3 especies siguen vivas (tienen al menos un individuo)
+    int especiesVivas( ) const
+    {
+      int n = 0;
+      for( int e = 1; e <= 3; e++ )
+        if( contarEspecie( e ) > 0 )
+          n++;
+      return n;
+    }
+
+    // [NUEVO] Numero (1, 2 o 3) de la unica especie que queda viva, o 0 si no hay
+    //         exactamente una (hay varias, o ninguna).
+    int unicaEspecieViva( ) const
+    {
+      if( especiesVivas( ) != 1 )
+        return 0;
+      for( int e = 1; e <= 3; e++ )
+        if( contarEspecie( e ) > 0 )
+          return e;
+      return 0;
+    }
+
+    // Probabilidad (en %) de morir de forma natural en un turno.
+    // El gen de resistencia la baja, pero nunca por debajo de 1%.
     int probMuerte( int especie ) const
     {
       int base;
@@ -242,8 +270,8 @@ class Mundo
       return base;
     }
 
-    // [NUEVO] Probabilidad (en %) de reproducirse en un turno si hay pareja y hueco.
-    //         El gen de fertilidad y la bendicion la suben.
+    // Probabilidad (en %) de reproducirse en un turno si hay pareja y hueco.
+    // El gen de fertilidad y la bendicion la suben.
     int probReproduccion( int especie ) const
     {
       int p;
@@ -261,9 +289,9 @@ class Mundo
       return p;
     }
 
-    // [NUEVO] Probabilidad (en %) de que el atacante gane el combate contra el rival.
-    //         La fuerza del atacante la sube y la fuerza del rival (defensa) la baja.
-    //         C es pacifista: nunca se defiende con exito.
+    // Probabilidad (en %) de que el atacante gane el combate contra el rival.
+    // La fuerza del atacante la sube y la fuerza del rival (defensa) la baja.
+    // C es pacifista: nunca se defiende con exito.
     int probVictoria( int atacante, int rival ) const
     {
       if( rival == 3 )
@@ -277,7 +305,7 @@ class Mundo
     }
 
     // Advances the world one turn: combat, natural death, reproduction, aging, evolution.
-    // [MODIFICADO] Ahora devuelve el aviso de evolucion de ese turno ("" si no hubo).
+    // Devuelve el aviso de evolucion de ese turno ("" si no hubo).
     string avanzarTurno( )
     {
       int total = filas * columnas;
@@ -408,8 +436,8 @@ class Mundo
       return aviso;
     }
 
-    // [NUEVO] Evento divino: plaga. Cada individuo muere con 30% de probabilidad.
-    //         Devuelve cuantos murieron.
+    // Evento divino: plaga. Cada individuo muere con 30% de probabilidad.
+    // Devuelve cuantos murieron.
     int plaga( )
     {
       int muertos = 0;
@@ -425,12 +453,11 @@ class Mundo
       return muertos;
     }
 
-    // [NUEVO] Evento divino: bendicion. +10% de natalidad durante 10 turnos.
+    // Evento divino: bendicion. +10% de natalidad durante 10 turnos.
     void bendecir( )
     { bendicion = 10; }
 
-    // [NUEVO] Imprime turno, poblacion y genes de cada especie
-    // [MODIFICADO] Igual que el tablero: se arma como texto (estadoTexto) y luego se imprime.
+    // Turno, poblacion y genes de cada especie, como texto
     string estadoTexto( ) const
     {
       ostringstream s;
@@ -440,6 +467,8 @@ class Mundo
         << colorDe( 3, true ) << "C=" << contarEspecie( 3 ) << colorReset( ) << '\n';
       if( bendicion > 0 )
         s << "Bendicion activa: " << bendicion << " turnos" << '\n';
+      else
+        s << '\n';                                // Linea vacia: asi el menu no se mueve
       s << "Genes (nivel 0-" << MAX_NIVEL << "):" << '\n';
       for( int e = 1; e <= 3; e++ )
         s << "  " << colorDe( e, true ) << (char)( 'A' + e - 1 ) << colorReset( )
@@ -449,10 +478,7 @@ class Mundo
       return s.str( );
     }
 
-    void mostrarEstado( ) const
-    { cout << estadoTexto( ); }
-
-    // [NUEVO] Guarda el mundo completo (tablero, edades, genes, turno) en un archivo de texto.
+    // Guarda el mundo completo (tablero, edades, genes, turno) en un archivo de texto.
     bool guardar( const string & ruta, const string & nombre ) const
     {
       ofstream f( ruta.c_str( ) );
@@ -473,8 +499,8 @@ class Mundo
       return f.good( );
     }
 
-    // [NUEVO] Lee un mundo guardado. Devuelve un Mundo nuevo (quien lo reciba debe hacerle
-    //         delete) o NULL si el archivo no existe o esta danado.
+    // Lee un mundo guardado. Devuelve un Mundo nuevo (quien lo reciba debe hacerle
+    // delete) o NULL si el archivo no existe o esta danado.
     static Mundo * cargar( const string & ruta, string & nombre )
     {
       ifstream f( ruta.c_str( ) );
@@ -535,131 +561,135 @@ class Mundo
 };                                   // cierre de la clase
 
 // ===========================================================================
-// Funciones de interaccion (fuera de la clase).
+// [NUEVO] Terminal: colores, teclas sin Enter, pausas y "pintar" una pantalla.
 // ===========================================================================
 
-// Lee un entero por teclado y no devuelve hasta que este dentro de [minv, maxv].
-// Si el usuario escribe basura (una letra, por ejemplo) limpia el buffer y vuelve a pedir.
-// Si se acaba la entrada (EOF / Ctrl+Z / Ctrl+D) corta el programa en vez de quedarse
-// en un bucle infinito.
-// [MODIFICADO] Al leer bien un numero descarta el resto de la linea, asi un getline
-//              posterior (el nombre de la partida) no se encuentra con un Enter pendiente.
-int leerEnteroEnRango( const string & prompt, int minv, int maxv )
+// Codigos de las teclas especiales que devuelve leerTecla()
+const int TECLA_ARRIBA = 1001;
+const int TECLA_ABAJO  = 1002;
+const int TECLA_IZQ    = 1003;
+const int TECLA_DER    = 1004;
+const int TECLA_SUPR   = 1005;
+
+bool crudoActivo = false;            // true mientras la terminal esta en modo "crudo"
+#ifndef _WIN32
+termios terminalOriginal;            // Configuracion de la terminal antes de pasar a crudo
+#endif
+
+// Modo crudo: las teclas llegan al instante (sin Enter) y no se escriben en pantalla.
+// En Windows _getch() ya funciona asi, por eso ahi no hace nada.
+void modoCrudo( bool activar )
 {
-  int v;
-  while( true )
+#ifndef _WIN32
+  if( activar && !crudoActivo )
   {
-    cout << prompt;
-    if( cin >> v )
-    {
-      cin.ignore( numeric_limits<streamsize>::max( ), '\n' );   // Descarta el resto de la linea
-      if( v >= minv && v <= maxv )
-        return v;                                 // Valor valido: listo
-    }
-    else
-    {
-      if( cin.eof( ) )                            // Ya no hay mas entrada
-      {
-        cout << endl;
-        exit( 0 );
-      }
-      cin.clear( );                               // Quita el estado de error de cin
-      cin.ignore( numeric_limits<streamsize>::max( ), '\n' ); // Descarta el resto de la linea
-    }
-    cout << "Valor invalido. Debe estar entre " << minv << " y " << maxv << "." << endl;
+    if( tcgetattr( 0, &terminalOriginal ) != 0 )
+      return;                                     // La entrada no es una terminal
+    termios crudo = terminalOriginal;
+    crudo.c_lflag &= ~( ICANON | ECHO );
+    crudo.c_cc[ VMIN ] = 1;
+    crudo.c_cc[ VTIME ] = 0;
+    tcsetattr( 0, TCSANOW, &crudo );
+    crudoActivo = true;
   }
-}
-
-// [NUEVO] Pide el nombre de la partida (maximo 31 caracteres)
-string leerNombre( )
-{
-  string n;
-  cout << "\nNombre de la partida: ";
-  if( !getline( cin, n ) )
-    exit( 0 );                                    // Se acabo la entrada
-  if( n.empty( ) )
-    n = "Partida";
-  if( n.size( ) > 31 )
-    n = n.substr( 0, 31 );
-  return n;
-}
-
-// [NUEVO] Nombre del archivo de cada ranura: partida1.sav, partida2.sav, ...
-string rutaRanura( int s )
-{
-  return string( "partida" ) + (char)( '0' + s ) + ".sav";
-}
-
-// [NUEVO] Lee solo el nombre y el tamano de una partida guardada (para listarlas).
-bool leerResumen( const string & ruta, string & nombre, int & f, int & c )
-{
-  ifstream arch( ruta.c_str( ) );
-  if( !arch )
-    return false;
-  string cabecera;
-  getline( arch, cabecera );
-  if( cabecera != "ECOSISTEMA 1" )
-    return false;
-  getline( arch, nombre );
-  return ( arch >> f >> c ) ? true : false;
-}
-
-// [NUEVO] Muestra las ranuras de guardado con su nombre o "(vacia)"
-void listarRanuras( )
-{
-  for( int s = 1; s <= MAX_RANURAS; s++ )
+  else if( !activar && crudoActivo )
   {
-    string nombre;
-    int f, c;
-    cout << "  " << s << ". ";
-    if( leerResumen( rutaRanura( s ), nombre, f, c ) )
-      cout << nombre << " (" << f << "x" << c << ")" << endl;
-    else
-      cout << "(vacia)" << endl;
+    tcsetattr( 0, TCSANOW, &terminalOriginal );
+    crudoActivo = false;
   }
+#else
+  (void) activar;
+#endif
 }
 
-// Pantalla de inicio: muestra el titulo, la leyenda de especies y el menu.
-// Devuelve 1 (nueva simulacion), 2 (cargar partida) o 3 (salir).
-int pantallaInicio( )
+#ifndef _WIN32
+// Hay una tecla esperando? Espera como maximo ms milisegundos.
+bool hayEntrada( int ms )
 {
-  cout << endl;
-  cout << "========================================" << endl;
-  cout << "        SIMULADOR DE ECOSISTEMA"          << endl;
-  cout << "========================================" << endl;
-  cout << "  Especies:  A = 1    B = 2    C = 3"     << endl;
-  cout << "  minuscula = joven   MAYUSCULA = adulto" << endl;
-  cout << "----------------------------------------" << endl;
-  cout << "  1. Nueva simulacion"                    << endl;
-  cout << "  2. Cargar partida"                      << endl;
-  cout << "  3. Salir"                               << endl;
-  cout << "----------------------------------------" << endl;
-  return leerEnteroEnRango( "  Opcion: ", 1, 3 );
+  fd_set conj;
+  FD_ZERO( &conj );
+  FD_SET( 0, &conj );
+  timeval tv;
+  tv.tv_sec = ms / 1000;
+  tv.tv_usec = ( ms % 1000 ) * 1000;
+  return select( 1, &conj, NULL, NULL, &tv ) > 0;
 }
+#endif
 
-// Fase de colocacion: el jugador pone las especies donde quiera.
-// Repite: muestra el tablero con coordenadas, pregunta especie y celda, y la coloca.
-// Termina cuando el jugador escribe -1.
-void colocarEspecies( Mundo & m )
+// Espera una tecla y la devuelve. Las flechas y Supr se devuelven como TECLA_*.
+// Enter es 10 o 13, Esc es 27. Si se acaba la entrada (EOF) cierra el programa.
+int leerTecla( )
 {
-  cout << endl << "Coloca las especies en el tablero." << endl;
-  while( true )
+#ifdef _WIN32
+  int c = _getch( );
+  if( c == 0 || c == 224 )                        // Tecla especial: llegan dos codigos
   {
+    int d = _getch( );
+    if( d == 72 ) return TECLA_ARRIBA;
+    if( d == 80 ) return TECLA_ABAJO;
+    if( d == 75 ) return TECLA_IZQ;
+    if( d == 77 ) return TECLA_DER;
+    if( d == 83 ) return TECLA_SUPR;
+    return 0;
+  }
+  return c;
+#else
+  bool propio = !crudoActivo;                     // Si nadie activo el modo crudo, lo hago yo
+  if( propio )
+    modoCrudo( true );
+  unsigned char c;
+  if( read( 0, &c, 1 ) <= 0 )                     // Se acabo la entrada
+  {
+    modoCrudo( false );
     cout << endl;
-    m.mostrar( true );                            // Tablero con numeros de fila/columna
-    int especie = leerEnteroEnRango(
-      "\nEspecie (1=A, 2=B, 3=C, 0=borrar, -1=listo): ", -1, 3 );
-    if( especie == -1 )
-      break;                                      // El jugador termino de colocar
-    int i = leerEnteroEnRango( "  Fila: ",    0, m.getFilas( )    - 1 );
-    int j = leerEnteroEnRango( "  Columna: ", 0, m.getColumnas( ) - 1 );
-    m.ponerCelda( i, j, especie );                // 0 borra, 1/2/3 coloca especie
+    exit( 0 );
   }
+  int tecla = c;
+  if( c == 27 && hayEntrada( 50 ) )               // Esc seguido de mas bytes: flecha o Supr
+  {
+    unsigned char c2 = 0, c3 = 0;
+    if( read( 0, &c2, 1 ) == 1 && ( c2 == '[' || c2 == 'O' ) && read( 0, &c3, 1 ) == 1 )
+    {
+      if( c3 == 'A' )      tecla = TECLA_ARRIBA;
+      else if( c3 == 'B' ) tecla = TECLA_ABAJO;
+      else if( c3 == 'C' ) tecla = TECLA_DER;
+      else if( c3 == 'D' ) tecla = TECLA_IZQ;
+      else if( c3 == '3' )                        // Supr llega como Esc [ 3 ~
+      {
+        unsigned char c4;
+        if( read( 0, &c4, 1 ) == 1 )
+          tecla = TECLA_SUPR;
+      }
+      else                 tecla = 0;
+    }
+  }
+  if( propio )
+    modoCrudo( false );
+  return tecla;
+#endif
 }
 
-// ===========================================================================
-// [NUEVO] Animacion
-// ===========================================================================
+// [NUEVO] Espera una tecla como maximo ms milisegundos. Devuelve la tecla, o -1 si paso el
+//         tiempo sin que se pulsara ninguna. Es lo que hace que la simulacion avance sola
+//         y a la vez responda al instante cuando el jugador pulsa algo.
+int esperarTecla( int ms )
+{
+#ifdef _WIN32
+  int espera = 0;
+  while( !_kbhit( ) )
+  {
+    if( espera >= ms )
+      return -1;
+    Sleep( 10 );
+    espera += 10;
+  }
+  return leerTecla( );
+#else
+  if( !hayEntrada( ms ) )
+    return -1;
+  return leerTecla( );
+#endif
+}
 
 // Activa los colores ANSI. En Windows hay que pedirle a la consola que los entienda
 // (Windows 10 o superior); si no puede, el juego sigue en blanco y negro.
@@ -676,42 +706,39 @@ void activarAnsi( )
 #endif
 }
 
-// Pausa entre cuadro y cuadro (milisegundos)
-void pausa( int ms )
-{
-#ifdef _WIN32
-  Sleep( ms );
-#else
-  usleep( ms * 1000 );
-#endif
-}
-
-// En Windows permite detener la animacion pulsando cualquier tecla.
-bool teclaPulsada( )
-{
-#ifdef _WIN32
-  if( _kbhit( ) )
-  {
-    _getch( );
-    return true;
-  }
-#endif
-  return false;
-}
-
-// Borra la pantalla y deja el cursor arriba a la izquierda
-void limpiarPantalla( )
+// Dibuja una pantalla completa SIEMPRE desde la esquina de arriba a la izquierda,
+// pisando lo que habia. Asi nada se desplaza hacia abajo: cada pantalla reemplaza a la anterior.
+void pintar( const string & cuadro )
 {
   if( ansiActivo )
-    cout << "\033[2J\033[H" << flush;
+  {
+    string con = "\033[H";                        // Cursor arriba a la izquierda (sin borrar)
+    for( size_t k = 0; k < cuadro.size( ); k++ )
+    {
+      if( cuadro[ k ] == '\n' )
+        con += "\033[K";                          // Borra lo que sobre de la linea anterior
+      con += cuadro[ k ];
+    }
+    con += "\033[K\033[J";                        // Borra lo que sobre al final y debajo
+    cout << con << flush;
+  }
   else
   {
 #ifdef _WIN32
-    system( "cls" );
+    system( "cls" );                              // Sin ANSI: se borra todo en cada pantalla
+    cout << cuadro << flush;
 #else
-    system( "clear" );
+    cout << cuadro << endl;                       // Sin terminal (por ejemplo, una prueba)
 #endif
   }
+}
+
+// Quita los saltos de linea del final de un texto
+string quitarSaltos( string s )
+{
+  while( !s.empty( ) && s[ s.size( ) - 1 ] == '\n' )
+    s.erase( s.size( ) - 1 );
+  return s;
 }
 
 // Devuelve las ultimas k lineas de un texto (para mostrar los ultimos avisos de evolucion)
@@ -732,177 +759,507 @@ string ultimasLineas( const string & texto, int k )
   return texto;
 }
 
-// Avanza n turnos mostrando cada uno: el tablero se redibuja siempre en el mismo lugar de
-// la pantalla, con una pausa de ms milisegundos entre turnos.
-void animarTurnos( Mundo & m, int n, int ms, const string & nombre )
+// ===========================================================================
+// Lectura de datos
+// ===========================================================================
+
+// Lee un entero por teclado (con Enter) y no devuelve hasta que este dentro de [minv, maxv].
+// [MODIFICADO] Si el valor es invalido, el aviso aparece en la misma linea del prompt en vez
+//              de agregar lineas nuevas hacia abajo.
+// Si se acaba la entrada (EOF / Ctrl+Z / Ctrl+D) corta el programa en vez de quedarse
+// en un bucle infinito.
+int leerEnteroEnRango( const string & prompt, int minv, int maxv )
 {
-  string historial = "";                          // Avisos de evolucion acumulados
-  limpiarPantalla( );
-  for( int t = 0; t < n; t++ )
+  int v;
+  bool invalido = false;
+  while( true )
   {
-    historial += m.avanzarTurno( );
-
-    ostringstream f;                              // El cuadro completo, armado como texto
-    f << "=== " << nombre << " ===   simulando " << ( t + 1 ) << "/" << n << '\n';
-    f << m.tablero( ) << '\n';
-    f << m.estadoTexto( );
-    if( !historial.empty( ) )
-      f << '\n' << ultimasLineas( historial, 5 );
-#ifdef _WIN32
-    f << '\n' << "(pulsa una tecla para detener)" << '\n';
-#endif
-    string cuadro = f.str( );
-
-    if( ansiActivo )
+    if( invalido )
     {
-      string con = "\033[H";                      // Cursor arriba a la izquierda (sin borrar)
-      for( size_t k = 0; k < cuadro.size( ); k++ )
-      {
-        if( cuadro[ k ] == '\n' )
-          con += "\033[K";                        // Borra lo que sobre de la linea anterior
-        con += cuadro[ k ];
-      }
-      con += "\033[J";                            // Borra lo que sobre debajo del cuadro
-      cout << con << flush;
+      if( ansiActivo )
+        cout << "\033[A\r\033[K";                 // Sube a la linea del prompt y la borra
+      cout << "(entre " << minv << " y " << maxv << ") ";
+    }
+    cout << prompt << flush;
+    if( cin >> v )
+    {
+      cin.ignore( numeric_limits<streamsize>::max( ), '\n' );   // Descarta el resto de la linea
+      if( v >= minv && v <= maxv )
+        return v;                                 // Valor valido: listo
     }
     else
     {
-      limpiarPantalla( );                         // Sin ANSI: se borra todo en cada cuadro
-      cout << cuadro << flush;
+      if( cin.eof( ) )                            // Ya no hay mas entrada
+      {
+        cout << endl;
+        exit( 0 );
+      }
+      cin.clear( );                               // Quita el estado de error de cin
+      cin.ignore( numeric_limits<streamsize>::max( ), '\n' ); // Descarta el resto de la linea
     }
-
-    if( t < n - 1 )
-    {
-      pausa( ms );
-      if( teclaPulsada( ) )
-        break;                                    // El jugador detuvo la animacion
-    }
+    invalido = true;
   }
 }
 
-// [NUEVO] Menu de eventos divinos
-void eventoDivino( Mundo & m )
+// [NUEVO] Elige una opcion de un menu con UNA tecla (sin Enter). Solo acepta digitos
+//         entre minv y maxv; cualquier otra tecla se ignora.
+int leerOpcion( int minv, int maxv )
 {
-  cout << endl << "--- EVENTO DIVINO ---" << endl;
-  cout << "  1. Plaga (mata ~30% de los individuos al azar)" << endl;
-  cout << "  2. Bendicion (+10% de natalidad durante 10 turnos)" << endl;
-  cout << "  3. Volver" << endl;
-  int op = leerEnteroEnRango( "  Opcion: ", 1, 3 );
+  bool propio = !crudoActivo;        // Si la simulacion ya lo activo, no lo apago al salir
+  modoCrudo( true );
+  int v;
+  while( true )
+  {
+    int t = leerTecla( );
+    if( t >= '0' + minv && t <= '0' + maxv )
+    {
+      v = t - '0';
+      break;
+    }
+  }
+  if( propio )
+    modoCrudo( false );
+  return v;
+}
+
+// Pide el nombre de la partida (maximo 31 caracteres)
+string leerNombre( const string & prompt )
+{
+  string n;
+  cout << prompt << flush;
+  if( !getline( cin, n ) )
+    exit( 0 );                                    // Se acabo la entrada
+  if( n.empty( ) )
+    n = "Partida";
+  if( n.size( ) > 31 )
+    n = n.substr( 0, 31 );
+  return n;
+}
+
+// Nombre del archivo de cada ranura: partida1.sav, partida2.sav, ...
+string rutaRanura( int s )
+{
+  return string( "partida" ) + (char)( '0' + s ) + ".sav";
+}
+
+// Lee solo el nombre y el tamano de una partida guardada (para listarlas).
+bool leerResumen( const string & ruta, string & nombre, int & f, int & c )
+{
+  ifstream arch( ruta.c_str( ) );
+  if( !arch )
+    return false;
+  string cabecera;
+  getline( arch, cabecera );
+  if( cabecera != "ECOSISTEMA 1" )
+    return false;
+  getline( arch, nombre );
+  return ( arch >> f >> c ) ? true : false;
+}
+
+// Las ranuras de guardado con su nombre o "(vacia)", como texto
+string textoRanuras( )
+{
+  ostringstream s;
+  for( int k = 1; k <= MAX_RANURAS; k++ )
+  {
+    string nombre;
+    int f, c;
+    s << "  " << k << ". ";
+    if( leerResumen( rutaRanura( k ), nombre, f, c ) )
+      s << nombre << " (" << f << "x" << c << ")" << '\n';
+    else
+      s << "(vacia)" << '\n';
+  }
+  return s.str( );
+}
+
+// ===========================================================================
+// Pantallas
+// ===========================================================================
+
+// Pantalla de inicio. Devuelve 1 (nueva simulacion), 2 (cargar partida) o 3 (salir).
+// mensaje: aviso opcional que se muestra al final (por ejemplo, "No se pudo cargar...").
+int pantallaInicio( const string & mensaje )
+{
+  ostringstream f;
+  f << "========================================" << '\n';
+  f << "        SIMULADOR DE ECOSISTEMA"           << '\n';
+  f << "========================================" << '\n';
+  f << "  Especies:  " << colorDe( 1, true ) << "A" << colorReset( )
+    << "    " << colorDe( 2, true ) << "B" << colorReset( )
+    << "    " << colorDe( 3, true ) << "C" << colorReset( ) << '\n';
+  f << "  minuscula = joven   MAYUSCULA = adulto"  << '\n';
+  f << "----------------------------------------" << '\n';
+  f << "  1. Nueva simulacion"                     << '\n';
+  f << "  2. Cargar partida"                       << '\n';
+  f << "  3. Salir"                                << '\n';
+  f << "----------------------------------------" << '\n';
+  f << "  Opcion: ";
+  if( !mensaje.empty( ) )
+    f << "\n\n" << mensaje;
+  pintar( f.str( ) );
+  return leerOpcion( 1, 3 );
+}
+
+// Texto del "pincel" del editor: la especie con su color, o "borrar"
+string nombrePincel( int pincel )
+{
+  if( pincel == 0 )
+    return "borrar";
+  return colorDe( pincel, true ) + string( 1, (char)( 'A' + pincel - 1 ) ) + colorReset( );
+}
+
+// [NUEVO] Editor con cursor. Reemplaza al antiguo "Especie / Fila / Columna": ahora te
+//         mueves por el tablero y pones la especie justo donde esta el cursor.
+//
+//   Flechas o WASD : mover el cursor
+//   1 / 2 / 3      : poner A / B / C en el cursor (y quedan como pincel)
+//   0              : borrar en el cursor (y el pincel pasa a ser "borrar")
+//   Espacio        : poner el pincel actual
+//   Supr           : borrar en el cursor sin cambiar el pincel
+//   P              : modo pintar: al mover el cursor se pinta con el pincel
+//   L (dos veces)  : limpiar todo el tablero
+//   Enter o Esc    : terminar
+void editarMundo( Mundo & m, const string & titulo )
+{
+  int ci = 0;                        // Fila del cursor
+  int cj = 0;                        // Columna del cursor
+  int pincel = 1;                    // Que se pone con Espacio (0 = borrar)
+  bool pintando = false;             // Modo pintar
+  bool pidioLimpiar = false;         // Ya pulso L una vez?
+  bool editando = true;
+  bool propio = !crudoActivo;        // Si la simulacion ya lo activo, no lo apago al salir
+  modoCrudo( true );
+  while( editando )
+  {
+    ostringstream f;
+    f << "=== " << titulo << " ===" << '\n';
+    f << m.tablero( ci, cj ) << '\n';
+    f << "Cursor: fila " << ci << ", columna " << cj
+      << "   Pincel: " << nombrePincel( pincel )
+      << "   Pintar al mover: " << ( pintando ? "SI" : "NO" ) << '\n';
+    f << '\n';
+    f << "  Flechas / WASD : mover el cursor"                       << '\n';
+    f << "  1 2 3          : poner A / B / C aqui    0 : borrar"    << '\n';
+    f << "  Espacio        : poner el pincel         Supr : borrar" << '\n';
+    f << "  P              : modo pintar (al mover se pinta)"       << '\n';
+    f << "  L              : limpiar todo (pulsala dos veces)"      << '\n';
+    f << "  Enter / Esc    : terminar"                              << '\n';
+    if( pidioLimpiar )
+      f << '\n' << "Pulsa L otra vez para limpiar TODO el tablero (otra tecla cancela).";
+    pintar( f.str( ) );
+
+    int t = leerTecla( );
+    bool eraL = ( t == 'l' || t == 'L' );
+    bool seMovio = false;
+    if( t == TECLA_ARRIBA || t == 'w' || t == 'W' )
+    {
+      if( ci > 0 ) { ci--; seMovio = true; }
+    }
+    else if( t == TECLA_ABAJO || t == 's' || t == 'S' )
+    {
+      if( ci < m.getFilas( ) - 1 ) { ci++; seMovio = true; }
+    }
+    else if( t == TECLA_IZQ || t == 'a' || t == 'A' )
+    {
+      if( cj > 0 ) { cj--; seMovio = true; }
+    }
+    else if( t == TECLA_DER || t == 'd' || t == 'D' )
+    {
+      if( cj < m.getColumnas( ) - 1 ) { cj++; seMovio = true; }
+    }
+    else if( t >= '0' && t <= '3' )
+    {
+      pincel = t - '0';
+      m.ponerCelda( ci, cj, pincel );
+    }
+    else if( t == ' ' )
+      m.ponerCelda( ci, cj, pincel );
+    else if( t == TECLA_SUPR || t == 8 || t == 127 )
+      m.ponerCelda( ci, cj, 0 );
+    else if( t == 'p' || t == 'P' )
+    {
+      pintando = !pintando;
+      if( pintando )
+        m.ponerCelda( ci, cj, pincel );           // Empieza pintando donde esta parado
+    }
+    else if( eraL )
+    {
+      if( pidioLimpiar )
+      {
+        m.vaciar( );
+        pidioLimpiar = false;
+      }
+      else
+        pidioLimpiar = true;
+    }
+    else if( t == 10 || t == 13 || t == 27 )
+      editando = false;
+
+    if( seMovio && pintando )
+      m.ponerCelda( ci, cj, pincel );
+    if( !eraL )
+      pidioLimpiar = false;                       // Cualquier otra tecla cancela el "limpiar"
+  }
+  if( propio )
+    modoCrudo( false );
+}
+
+// Menu de eventos divinos. Devuelve el mensaje con lo que paso ("" si no hizo nada).
+string eventoDivino( Mundo & m )
+{
+  ostringstream f;
+  f << "=== EVENTO DIVINO ===" << '\n' << '\n';
+  f << "  1. Plaga (mata ~30% de los individuos al azar)" << '\n';
+  f << "  2. Bendicion (+10% de natalidad durante 10 turnos)" << '\n';
+  f << "  3. Volver" << '\n' << '\n';
+  f << "  Opcion: ";
+  pintar( f.str( ) );
+  int op = leerOpcion( 1, 3 );
   if( op == 1 )
-    cout << "La plaga se llevo a " << m.plaga( ) << " individuos." << endl;
-  else if( op == 2 )
+  {
+    ostringstream r;
+    r << "La plaga se llevo a " << m.plaga( ) << " individuos.";
+    return r.str( );
+  }
+  if( op == 2 )
   {
     m.bendecir( );
-    cout << "Una bendicion cae sobre el mundo." << endl;
+    return "Una bendicion cae sobre el mundo.";
   }
+  return "";
 }
 
-// [NUEVO] Guarda la partida en una de las ranuras
-void guardarPartida( const Mundo & m, const string & nombre )
+// Guarda la partida en una de las ranuras. Devuelve el mensaje con el resultado.
+string guardarPartida( const Mundo & m, const string & nombre )
 {
-  cout << endl << "Ranuras de guardado:" << endl;
-  listarRanuras( );
-  int s = leerEnteroEnRango( "Ranura (1-5, 0=cancelar): ", 0, MAX_RANURAS );
+  pintar( "=== GUARDAR PARTIDA ===\n\n" + textoRanuras( ) + "  0. Cancelar\n\n  Ranura: " );
+  int s = leerOpcion( 0, MAX_RANURAS );
   if( s == 0 )
-    return;
+    return "Guardado cancelado.";
   string otro;
   int f, c;
   if( leerResumen( rutaRanura( s ), otro, f, c ) )
   {
-    if( leerEnteroEnRango( "Esa ranura ya tiene una partida. Sobrescribir? (1=si, 0=no): ", 0, 1 ) == 0 )
-      return;
+    ostringstream q;
+    q << "=== GUARDAR PARTIDA ===" << '\n' << '\n';
+    q << "La ranura " << s << " ya tiene una partida (" << otro << ")." << '\n';
+    q << "Sobrescribir?" << '\n' << '\n';
+    q << "  1. Si" << '\n' << "  0. No" << '\n' << '\n' << "  Opcion: ";
+    pintar( q.str( ) );
+    if( leerOpcion( 0, 1 ) == 0 )
+      return "Guardado cancelado.";
   }
+  ostringstream r;
   if( m.guardar( rutaRanura( s ), nombre ) )
-    cout << "Partida guardada en la ranura " << s << "." << endl;
+    r << "Partida guardada en la ranura " << s << ".";
   else
-    cout << "No se pudo guardar la partida." << endl;
+    r << "No se pudo guardar la partida.";
+  return r.str( );
 }
 
-// [NUEVO] Bucle principal de una partida: muestra el mundo y deja avanzar, intervenir,
-//         editar, guardar o salir. Reemplaza al for fijo de turnos de la version anterior.
-void simular( Mundo & m, const string & nombre )
+// [NUEVO] Pantalla de resultado: se muestra cuando la partida termina. Dice quien gano (o
+//         que hubo extincion total), el tablero final y los datos de cada especie, y deja
+//         guardar la partida o volver al menu.
+//         ganadora: 1, 2 o 3 si gano esa especie; 0 si todas se extinguieron.
+void pantallaResultado( const Mundo & m, const string & nombre, int ganadora )
 {
-  bool verTablero = true;            // Despues de una animacion el ultimo cuadro ya esta en pantalla
+  string mensaje = "";
   while( true )
   {
-    if( verTablero )
-    {
-      cout << endl << "=== " << nombre << " ===" << endl;
-      m.mostrar( );
-      cout << endl;
-      m.mostrarEstado( );
-    }
-    verTablero = true;
-    cout << endl;
-    cout << "  1. Avanzar 1 turno"       << endl;
-    cout << "  2. Avanzar varios turnos" << endl;
-    cout << "  3. Evento divino"         << endl;
-    cout << "  4. Editar mundo"          << endl;
-    cout << "  5. Guardar partida"       << endl;
-    cout << "  6. Volver al menu"        << endl;
-    int op = leerEnteroEnRango( "  Opcion: ", 1, 6 );
-    if( op == 1 )
-    {
-      string aviso = m.avanzarTurno( );
-      if( !aviso.empty( ) )
-        cout << aviso;
-    }
-    else if( op == 2 )
-    {
-      int n = leerEnteroEnRango( "Cuantos turnos? (1-100): ", 1, 100 );
-      cout << "  Velocidad: 1 = lenta   2 = normal   3 = rapida" << endl;
-      int v = leerEnteroEnRango( "  Velocidad (1-3): ", 1, 3 );
-      int ms = ( v == 1 ) ? 400 : ( v == 2 ) ? 150 : 50;
-      animarTurnos( m, n, ms, nombre );
-      verTablero = false;
-    }
-    else if( op == 3 )
-      eventoDivino( m );
-    else if( op == 4 )
-      colocarEspecies( m );
-    else if( op == 5 )
-      guardarPartida( m, nombre );
+    ostringstream f;
+    f << "========================================" << '\n';
+    f << "         FIN DE LA SIMULACION"            << '\n';
+    f << "========================================" << '\n';
+    if( ganadora != 0 )
+      f << "  " << colorDe( ganadora, true ) << "GANA LA ESPECIE " << (char)( 'A' + ganadora - 1 )
+        << colorReset( ) << "  (es la unica que quedo en pie)" << '\n';
     else
-      break;                                      // Volver al menu principal
+      f << "  EXTINCION TOTAL: no sobrevivio ninguna especie. Nadie gana." << '\n';
+    f << "  Partida: " << nombre << '\n' << '\n';
+    f << m.tablero( ) << '\n';
+    f << m.estadoTexto( ) << '\n';
+    f << "  1. Guardar partida" << '\n';
+    f << "  2. Volver al menu"  << '\n';
+    f << '\n' << mensaje;
+    pintar( f.str( ) );
+
+    if( leerOpcion( 1, 2 ) == 2 )
+      break;
+    mensaje = guardarPartida( m, nombre );
   }
+}
+
+// Velocidades de la simulacion: milisegundos que dura cada turno en cada nivel (1 = la mas lenta)
+const int NIVELES_VEL = 8;
+const int MS_NIVEL[ NIVELES_VEL ] = { 1000, 700, 500, 350, 200, 120, 60, 30 };
+const int NIVEL_INICIAL = 4;
+
+// "Velocidad: [####----] 4/8 (350 ms por turno)   AVANZANDO"
+string textoVelocidad( int nivel, bool pausado )
+{
+  ostringstream s;
+  s << "Velocidad: [";
+  for( int k = 1; k <= NIVELES_VEL; k++ )
+    s << ( k <= nivel ? '#' : '-' );
+  s << "] " << nivel << "/" << NIVELES_VEL
+    << "  (" << MS_NIVEL[ nivel - 1 ] << " ms por turno)   "
+    << ( pausado ? "PAUSADO" : "AVANZANDO" );
+  return s.str( );
+}
+
+// Pantalla de una partida. La simulacion AVANZA SOLA; el jugador controla la velocidad,
+// pausa, interviene, edita, guarda o sale, y todo se redibuja en el mismo lugar.
+// [MODIFICADO] Ahora la partida TERMINA: gana la ultima especie en pie (cuando antes
+//              compitieron al menos dos) o hay extincion total. Despues se muestra la
+//              pantalla de resultado.
+void simular( Mundo & m, const string & nombre )
+{
+  int nivel = NIVEL_INICIAL;         // Nivel de velocidad actual (1..NIVELES_VEL)
+  bool pausado = false;
+  string mensaje = "";               // Resultado de la ultima accion (plaga, guardado...)
+  string historial = "";             // Ultimos avisos de evolucion
+  bool huboVida = false;             // Alguna vez hubo individuos en esta partida
+  bool huboCompetencia = false;      // Alguna vez hubo 2 o mas especies a la vez
+  bool revisarFin = false;           // Solo se mira si termino despues de un turno o un evento
+  bool dentro = true;
+  modoCrudo( true );                 // Teclas al instante y sin que se escriban en pantalla
+  while( dentro )
+  {
+    // --- Estado de la competencia ---
+    int vivas = m.especiesVivas( );
+    if( vivas >= 1 )
+      huboVida = true;
+    if( vivas >= 2 )
+      huboCompetencia = true;
+
+    // --- Fin de la partida ---
+    // Gana la ultima especie en pie (si antes hubo competencia). Si todas se extinguen,
+    // nadie gana. Editar el mundo nunca termina la partida por si solo.
+    if( revisarFin )
+    {
+      if( vivas == 1 && huboCompetencia )
+      {
+        pantallaResultado( m, nombre, m.unicaEspecieViva( ) );
+        break;
+      }
+      if( vivas == 0 && huboVida )
+      {
+        pantallaResultado( m, nombre, 0 );
+        break;
+      }
+    }
+    revisarFin = false;
+
+    // --- Dibujo de la pantalla ---
+    ostringstream f;
+    f << "=== " << nombre << " ===" << '\n';
+    f << m.tablero( ) << '\n';
+    f << m.estadoTexto( ) << '\n';
+    f << textoVelocidad( nivel, pausado ) << '\n';
+    if( huboCompetencia )
+      f << "Objetivo: que quede una sola especie viva." << '\n';
+    else
+      f << "Aviso: sin dos especies no hay ganador. Agrega otra en Editar mundo." << '\n';
+    f << '\n';
+    f << "  1. Pausar / Reanudar"             << '\n';
+    f << "  2. Aumentar velocidad   (+)"      << '\n';
+    f << "  3. Disminuir velocidad  (-)"      << '\n';
+    f << "  4. Evento divino"                 << '\n';
+    f << "  5. Editar mundo"                  << '\n';
+    f << "  6. Guardar partida"               << '\n';
+    f << "  7. Volver al menu"                << '\n';
+    f << '\n' << mensaje << '\n';
+    f << quitarSaltos( ultimasLineas( historial, 3 ) );
+    pintar( f.str( ) );
+
+    int t;
+    if( pausado )
+      t = leerTecla( );                           // En pausa: espera hasta que pulse algo
+    else
+      t = esperarTecla( MS_NIVEL[ nivel - 1 ] );  // Avanzando: espera lo que dura un turno
+
+    if( t == -1 )                                 // Paso el tiempo sin tecla: avanza un turno
+    {
+      historial += m.avanzarTurno( );
+      historial = ultimasLineas( historial, 3 );  // Solo se guardan los ultimos avisos
+      revisarFin = true;
+      continue;
+    }
+
+    mensaje = "";                                 // Cualquier tecla borra el mensaje anterior
+    if( t == '1' || t == ' ' )
+      pausado = !pausado;
+    else if( t == '2' || t == '+' || t == '=' )
+    {
+      if( nivel < NIVELES_VEL )
+        nivel++;
+    }
+    else if( t == '3' || t == '-' || t == '_' )
+    {
+      if( nivel > 1 )
+        nivel--;
+    }
+    else if( t == '4' )
+    {
+      mensaje = eventoDivino( m );
+      revisarFin = true;                          // Una plaga puede dejar a una sola especie
+    }
+    else if( t == '5' )
+    {
+      editarMundo( m, "EDITAR MUNDO: " + nombre );
+      huboVida = false;                           // Tras editar, la competencia se vuelve a
+      huboCompetencia = false;                    // calcular con el mundo que quedo
+    }
+    else if( t == '6' )
+      mensaje = guardarPartida( m, nombre );
+    else if( t == '7' )
+      dentro = false;                             // Volver al menu principal
+  }
+  modoCrudo( false );
 }
 
 // Main function
 int main( )
 {
   srand( (unsigned) time( 0 ) );     // Semilla: hace que el azar cambie en cada ejecucion
+#ifndef _WIN32
+  setvbuf( stdin, NULL, _IONBF, 0 ); // Sin buffer: cin y las teclas sin Enter leen del mismo sitio
+#endif
   activarAnsi( );                    // Colores en la consola (si la consola los soporta)
 
+  string aviso = "";                 // Mensaje para mostrar en el menu principal
   while( true )                      // Vuelve al menu al terminar cada simulacion
   {
-    int op = pantallaInicio( );
+    int op = pantallaInicio( aviso );
+    aviso = "";
     if( op == 3 )                    // Salir
     {
-      cout << endl << "Hasta luego!" << endl;
+      pintar( "Hasta luego!\n" );
       break;
     }
 
     if( op == 1 )                    // Nueva simulacion
     {
-      int filas    = leerEnteroEnRango( "\nFilas del tablero (3-20): ",    MIN_TAM, MAX_TAM );
-      int columnas = leerEnteroEnRango( "Columnas del tablero (3-20): ",   MIN_TAM, MAX_TAM );
+      pintar( "=== NUEVA SIMULACION ===\n\n" );
+      int filas    = leerEnteroEnRango( "  Filas del tablero (3-20): ",    MIN_TAM, MAX_TAM );
+      int columnas = leerEnteroEnRango( "  Columnas del tablero (3-20): ", MIN_TAM, MAX_TAM );
+      string nombre = leerNombre( "  Nombre de la partida: " );
       Mundo m( filas, columnas );
-      string nombre = leerNombre( );
-      colocarEspecies( m );          // El jugador arma el mundo inicial
+      editarMundo( m, "COLOCA LAS ESPECIES" );   // El jugador arma el mundo inicial
       simular( m, nombre );
     }
     else                             // Cargar partida
     {
-      cout << endl << "Partidas guardadas:" << endl;
-      listarRanuras( );
-      int s = leerEnteroEnRango( "Ranura a cargar (1-5, 0=volver): ", 0, MAX_RANURAS );
+      pintar( "=== CARGAR PARTIDA ===\n\n" + textoRanuras( ) + "  0. Volver\n\n  Ranura: " );
+      int s = leerOpcion( 0, MAX_RANURAS );
       if( s == 0 )
         continue;
       string nombre;
       Mundo * m = Mundo::cargar( rutaRanura( s ), nombre );
       if( m == NULL )
       {
-        cout << "No se pudo cargar esa ranura (esta vacia o danada)." << endl;
+        aviso = "No se pudo cargar esa ranura (esta vacia o danada).";
         continue;
       }
       simular( *m, nombre );
