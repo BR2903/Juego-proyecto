@@ -35,6 +35,29 @@ const int TURNOS_EVOLUCION = 20;     // Cada cuantos turnos vivos una especie ev
 const int MAX_NIVEL        = 5;      // Nivel maximo de cada gen
 const int MAX_RANURAS      = 5;      // Cantidad de partidas que se pueden guardar
 
+// [NUEVO] Balance del combate. Se cambian aqui y afectan a toda la simulacion.
+const int PROB_ATAQUE_A    = 100;    // % de turnos en que A ataca si tiene un enemigo al lado
+const int VICTORIA_A_VS_B  = 66;     // % base de que A gane cuando ataca a B (B se defiende)
+const int CAPTURA_A_VS_C   = 100;    // % base de que A atrape a C cuando la ataca (si falla, C escapa)
+const int MUERTE_A         = 7;      // % de morir de forma natural por turno (A: la mas mortal)
+const int MUERTE_B         = 4;      //                                        (B: normal)
+const int MUERTE_C         = 3;      //                                        (C: la que mas vive)
+const int FERTIL_A         = 18;     // % de reproducirse por turno si hay pareja y hueco (A: normal)
+const int FERTIL_B         = 18;     //                                                   (B: normal)
+const int FERTIL_C         = 19;     //                                                   (C: la mas fertil)
+
+// [NUEVO] Contenidos especiales de una celda (ademas de 0 = vacio y 1/2/3 = especies)
+const int ABISMO = 4;                // Grieta abierta por un terremoto: nada vive ni nace aqui
+const int FUEGO  = 5;                // Fuego encendido: quema a los vecinos y se apaga solo
+
+// [NUEVO] Ajustes de los desastres naturales
+const int FUEGO_DURACION     = 2;    // Turnos que dura una celda ardiendo
+const int FUEGO_PROPAGACION  = 60;   // % de que el fuego salte a cada vecino con individuo, por turno
+const int EPIDEMIA_LETALIDAD = 40;   // % de la especie mas numerosa que muere en una epidemia
+const int PLAGA_LETALIDAD    = 30;   // % de individuos (de cualquier especie) que mueren en una plaga
+const int AUTO_OCASIONAL     = 2;    // % de probabilidad por turno de un desastre al azar (ocasionales)
+const int AUTO_FRECUENTE     = 6;    // % de probabilidad por turno de un desastre al azar (frecuentes)
+
 // ===========================================================================
 // Colores (codigos ANSI). Si la consola no los soporta, ansiActivo queda en false
 // y todo se imprime en blanco y negro.
@@ -49,6 +72,10 @@ string colorDe( int especie, bool adulto )
     return "";
   if( especie == 0 )
     return "\033[90m";
+  if( especie == ABISMO )
+    return "\033[33m";                           // Grieta: marron
+  if( especie == FUEGO )
+    return "\033[1;93m";                         // Fuego: amarillo brillante
   if( especie == 1 )
     return adulto ? "\033[1;32m" : "\033[32m";
   if( especie == 2 )
@@ -75,24 +102,24 @@ class Mundo
     int genes[ 4 ][ 3 ];             // Genes por especie: [0] resistencia, [1] fertilidad, [2] fuerza
 
     // Nombre de cada gen (para los avisos de evolucion)
-    static const char * nombreGen( int g )
+    // [MODIFICADO] El tercer gen de C es "camuflaje" (antes C no tenia tercer gen util, asi que
+    //              evolucionaba mas rapido que B y le ganaba aunque tuvieran los mismos numeros).
+    static const char * nombreGen( int especie, int g )
     {
       if( g == 0 )      return "resistencia (muere menos)";
       else if( g == 1 ) return "fertilidad (se reproduce mas)";
+      else if( especie == 3 ) return "camuflaje (es mas dificil de atrapar)";
       else              return "fuerza (gana mas combates)";
     }
 
     // Sube un nivel de un gen al azar de la especie. Devuelve el aviso (o "" si ya
-    // tiene todos los genes al maximo). C es pacifista: no gana combates, asi que
-    // su gen de fuerza no se puede mejorar.
+    // tiene todos los genes al maximo).
     string mutar( int especie )
     {
       int candidatos[ 3 ];
       int n = 0;
       for( int g = 0; g < 3; g++ )
       {
-        if( g == 2 && especie == 3 )
-          continue;
         if( genes[ especie ][ g ] < MAX_NIVEL )
           candidatos[ n++ ] = g;
       }
@@ -102,7 +129,7 @@ class Mundo
       genes[ especie ][ g ]++;
       ostringstream aviso;
       aviso << "  >> [Turno " << turno << "] La especie " << (char)( 'A' + especie - 1 )
-            << " evoluciono: " << nombreGen( g )
+            << " evoluciono: " << nombreGen( especie, g )
             << " (nivel " << genes[ especie ][ g ] << ")" << endl;
       return aviso.str( );
     }
@@ -175,10 +202,14 @@ class Mundo
         for( int j = 0; j < columnas; j++ )   // Recorre las columnas de esa fila
         {
           int valor = obtenerCelda( i, j );   // Lee que hay en la celda (i, j)
-          bool adulto = ( valor != 0 && edad[ i * columnas + j ] >= EDAD_ADULTA );
+          bool adulto = ( valor >= 1 && valor <= 3 && edad[ i * columnas + j ] >= EDAD_ADULTA );
           char ch;
           if( valor == 0 )
             ch = '.';                         // Vacia: punto
+          else if( valor == ABISMO )
+            ch = '#';                         // Grieta de un terremoto
+          else if( valor == FUEGO )
+            ch = '*';                         // Fuego
           else if( adulto )
             ch = (char)( 'A' + valor - 1 );   // Adulto: A, B o C
           else
@@ -259,11 +290,11 @@ class Mundo
     {
       int base;
       if( especie == 1 )
-        base = 7;                      // A: la mas mortal
+        base = MUERTE_A;               // A: la mas mortal
       else if( especie == 2 )
-        base = 4;                      // B: normal
+        base = MUERTE_B;               // B: normal
       else
-        base = 2;                      // C: la que mas vive
+        base = MUERTE_C;               // C: la que mas vive
       base = base - genes[ especie ][ 0 ];
       if( base < 1 )
         base = 1;
@@ -276,11 +307,11 @@ class Mundo
     {
       int p;
       if( especie == 1 )
-        p = 18;                        // A: normal
+        p = FERTIL_A;                  // A: normal
       else if( especie == 2 )
-        p = 15;                        // B: normal
+        p = FERTIL_B;                  // B: normal
       else
-        p = 24;                        // C: pacifista pero se reproduce mas
+        p = FERTIL_C;                  // C: pacifista pero se reproduce mas
       p = p + 3 * genes[ especie ][ 1 ];
       if( bendicion > 0 )
         p = p + 10;                    // Bendicion divina: +10% de natalidad
@@ -291,12 +322,19 @@ class Mundo
 
     // Probabilidad (en %) de que el atacante gane el combate contra el rival.
     // La fuerza del atacante la sube y la fuerza del rival (defensa) la baja.
-    // C es pacifista: nunca se defiende con exito.
+    // C es pacifista: nunca gana un combate ni se defiende; lo unico que puede hacer es que
+    // le cueste atraparla: tiene una probabilidad base de escapar y el gen de camuflaje
+    // la mejora (-6% de captura por nivel, nunca por debajo de 40%).
     int probVictoria( int atacante, int rival ) const
     {
       if( rival == 3 )
-        return 100;
-      int p = 70 + 5 * genes[ atacante ][ 2 ] - 5 * genes[ rival ][ 2 ];
+      {
+        int c = CAPTURA_A_VS_C - 6 * genes[ 3 ][ 2 ];
+        if( c < 40 )
+          c = 40;
+        return c;
+      }
+      int p = VICTORIA_A_VS_B + 5 * genes[ atacante ][ 2 ] - 5 * genes[ rival ][ 2 ];
       if( p < 5 )
         p = 5;
       if( p > 95 )
@@ -316,104 +354,156 @@ class Mundo
         nuevo[ k ] = celdas[ k ];                 // La copia empieza igual al mundo actual
         edadNueva[ k ] = edad[ k ];
       }
-      for( int i = 0; i < filas; i++ )
+      // --- [NUEVO] Fuego: cada celda ardiendo puede encender a los vecinos que tengan un
+      //     individuo (los quema) y se apaga despues de FUEGO_DURACION turnos. Las celdas que
+      //     se encienden en este turno empiezan a propagar recien en el siguiente.
+      for( int k = 0; k < total; k++ )
       {
-        for( int j = 0; j < columnas; j++ )
+        if( celdas[ k ] != FUEGO )
+          continue;
+        int fi = k / columnas;
+        int fj = k % columnas;
+        for( int di = -1; di <= 1; di++ )
         {
-          int idx = i * columnas + j;
-          int especie = celdas[ idx ];            // Que individuo hay aqui
-          if( especie == 0 )
-            continue;                               // Celda vacia: nada que hacer
-          if( nuevo[ idx ] != especie )
-            continue;                               // Lo mataron en combate este turno
-          if( rand( ) % 100 < probMuerte( especie ) )   // Muere de forma natural?
+          for( int dj = -1; dj <= 1; dj++ )
           {
-            nuevo[ idx ] = 0;                           // Se borra de la copia
-            edadNueva[ idx ] = 0;
-            continue;                                   // Un muerto no se reproduce
-          }
-
-          // --- Combate: solo A ataca; B se defiende y C es pacifista ---
-          if( especie == 1 )
-          {
-            int ei[ 8 ];                          // Filas de los enemigos vecinos
-            int ej[ 8 ];                          // Columnas de los enemigos vecinos
-            int enemigos = 0;
-            for( int di = -1; di <= 1; di++ )
+            if( di == 0 && dj == 0 )
+              continue;
+            int ni = fi + di;
+            int nj = fj + dj;
+            if( ni < 0 || nj < 0 || ni >= filas || nj >= columnas )
+              continue;
+            int nidx = ni * columnas + nj;
+            if( celdas[ nidx ] >= 1 && celdas[ nidx ] <= 3 && nuevo[ nidx ] == celdas[ nidx ]
+                && rand( ) % 100 < FUEGO_PROPAGACION )
             {
-              for( int dj = -1; dj <= 1; dj++ )
-              {
-                if( di == 0 && dj == 0 )
-                  continue;
-                int ni = i + di;
-                int nj = j + dj;
-                if( ni < 0 || nj < 0 || ni >= filas || nj >= columnas )
-                  continue;
-                int nidx = ni * columnas + nj;
-                // Enemigo = otra especie que sigue viva en la copia
-                if( celdas[ nidx ] != 0 && celdas[ nidx ] != especie && nuevo[ nidx ] == celdas[ nidx ] )
-                {
-                  ei[ enemigos ] = ni;
-                  ej[ enemigos ] = nj;
-                  enemigos++;
-                }
-              }
-            }
-            if( enemigos > 0 )
-            {
-              int r = rand( ) % enemigos;         // Escoge un enemigo al azar
-              int eidx = ei[ r ] * columnas + ej[ r ];
-              if( rand( ) % 100 < probVictoria( especie, celdas[ eidx ] ) )
-              {
-                nuevo[ eidx ] = 0;                // Gana A: muere el rival
-                edadNueva[ eidx ] = 0;
-              }
-              else
-              {
-                nuevo[ idx ] = 0;                 // Gana el rival: muere A
-                edadNueva[ idx ] = 0;
-                continue;
-              }
+              nuevo[ nidx ] = FUEGO;              // El individuo se quema y la celda arde
+              edadNueva[ nidx ] = 0;
             }
           }
-
-          // --- Reproduccion ---
-          if( contarVecinos( i, j, especie ) > 0 && rand( ) % 100 < probReproduccion( especie ) )
-          {
-            int vi[ 8 ];                          // Filas de los huecos libres
-            int vj[ 8 ];                          // Columnas de los huecos libres
-            int libres = 0;                       // Cantidad de huecos libres
-            for( int di = -1; di <= 1; di++ )
-            {
-              for( int dj = -1; dj <= 1; dj++ )
-              {
-                if( di == 0 && dj == 0 )
-                  continue;
-                int ni = i + di;
-                int nj = j + dj;
-                if( ni < 0 || nj < 0 || ni >= filas || nj >= columnas )
-                  continue;
-                if( nuevo[ ni * columnas + nj ] == 0 )   // Hueco libre en la copia
-                {
-                  vi[ libres ] = ni;
-                  vj[ libres ] = nj;
-                  libres++;
-                }
-              }
-            }
-            if( libres > 0 )                      // Si no hay donde poner al hijo, no nace
-            {
-              int elegido = rand( ) % libres;     // Escoge un hueco al azar
-              int cidx = vi[ elegido ] * columnas + vj[ elegido ];
-              nuevo[ cidx ] = especie;            // Nace el hijo
-              edadNueva[ cidx ] = 0;
-            }
-          }
-
-          // --- Envejecimiento ---
-          edadNueva[ idx ]++;
+        }
+        edadNueva[ k ]++;
+        if( edadNueva[ k ] >= FUEGO_DURACION )
+        {
+          nuevo[ k ] = 0;                         // El fuego se apaga: queda vacia
+          edadNueva[ k ] = 0;
         }
       }
+
+      // [NUEVO] Las celdas se procesan en ORDEN AL AZAR (se baraja cada turno). Antes se
+      //         recorrian siempre de arriba-izquierda a abajo-derecha y eso favorecia
+      //         sistematicamente a quien empezaba en las ultimas celdas, sin importar la especie.
+      int * orden = new int[ total ];
+      for( int k = 0; k < total; k++ )
+        orden[ k ] = k;
+      for( int k = total - 1; k > 0; k-- )        // Barajar (Fisher-Yates)
+      {
+        int r = rand( ) % ( k + 1 );
+        int tmp = orden[ k ];
+        orden[ k ] = orden[ r ];
+        orden[ r ] = tmp;
+      }
+      for( int o = 0; o < total; o++ )
+      {
+        int idx = orden[ o ];
+        int i = idx / columnas;                   // Fila de esta celda
+        int j = idx % columnas;                   // Columna de esta celda
+        int especie = celdas[ idx ];              // Que individuo hay aqui
+        if( especie < 1 || especie > 3 )
+          continue;                               // Vacia, abismo o fuego: no es un individuo
+        if( nuevo[ idx ] != especie )
+          continue;                               // Lo mataron en combate este turno
+        if( rand( ) % 100 < probMuerte( especie ) )   // Muere de forma natural?
+        {
+          nuevo[ idx ] = 0;                           // Se borra de la copia
+          edadNueva[ idx ] = 0;
+          continue;                                   // Un muerto no se reproduce
+        }
+
+        // --- Combate: solo A ataca; B se defiende y C es pacifista ---
+        bool peleo = false;                       // A que ataca ese turno no se reproduce (cuesta crecer)
+        if( especie == 1 && rand( ) % 100 < PROB_ATAQUE_A )
+        {
+          int ei[ 8 ];                          // Filas de los enemigos vecinos
+          int ej[ 8 ];                          // Columnas de los enemigos vecinos
+          int enemigos = 0;
+          for( int di = -1; di <= 1; di++ )
+          {
+            for( int dj = -1; dj <= 1; dj++ )
+            {
+              if( di == 0 && dj == 0 )
+                continue;
+              int ni = i + di;
+              int nj = j + dj;
+              if( ni < 0 || nj < 0 || ni >= filas || nj >= columnas )
+                continue;
+              int nidx = ni * columnas + nj;
+              // Enemigo = otra especie que sigue viva en la copia
+              if( celdas[ nidx ] >= 1 && celdas[ nidx ] <= 3 && celdas[ nidx ] != especie && nuevo[ nidx ] == celdas[ nidx ] )
+              {
+                ei[ enemigos ] = ni;
+                ej[ enemigos ] = nj;
+                enemigos++;
+              }
+            }
+          }
+          if( enemigos > 0 )
+          {
+            int r = rand( ) % enemigos;         // Escoge un enemigo al azar
+            int eidx = ei[ r ] * columnas + ej[ r ];
+            peleo = true;
+            if( rand( ) % 100 < probVictoria( especie, celdas[ eidx ] ) )
+            {
+              nuevo[ eidx ] = 0;                // Gana A: muere el rival
+              edadNueva[ eidx ] = 0;
+            }
+            else if( celdas[ eidx ] != 3 )
+            {
+              nuevo[ idx ] = 0;                 // Gana B (se defendio): muere A
+              edadNueva[ idx ] = 0;
+              continue;
+            }
+            // Si el rival era C y escapo: C es pacifista, no le hace nada a A
+          }
+        }
+
+        // --- Reproduccion ---
+        if( !peleo && contarVecinos( i, j, especie ) > 0 && rand( ) % 100 < probReproduccion( especie ) )
+        {
+          int vi[ 8 ];                          // Filas de los huecos libres
+          int vj[ 8 ];                          // Columnas de los huecos libres
+          int libres = 0;                       // Cantidad de huecos libres
+          for( int di = -1; di <= 1; di++ )
+          {
+            for( int dj = -1; dj <= 1; dj++ )
+            {
+              if( di == 0 && dj == 0 )
+                continue;
+              int ni = i + di;
+              int nj = j + dj;
+              if( ni < 0 || nj < 0 || ni >= filas || nj >= columnas )
+                continue;
+              if( nuevo[ ni * columnas + nj ] == 0 )   // Hueco libre en la copia
+              {
+                vi[ libres ] = ni;
+                vj[ libres ] = nj;
+                libres++;
+              }
+            }
+          }
+          if( libres > 0 )                      // Si no hay donde poner al hijo, no nace
+          {
+            int elegido = rand( ) % libres;     // Escoge un hueco al azar
+            int cidx = vi[ elegido ] * columnas + vj[ elegido ];
+            nuevo[ cidx ] = especie;            // Nace el hijo
+            edadNueva[ cidx ] = 0;
+          }
+        }
+
+        // --- Envejecimiento ---
+        edadNueva[ idx ]++;
+      }
+      delete [ ] orden;
       delete [ ] celdas;                          // Libera el arreglo viejo
       delete [ ] edad;
       celdas = nuevo;                             // Ahora el mundo apunta a la copia nueva
@@ -443,7 +533,7 @@ class Mundo
       int muertos = 0;
       for( int k = 0; k < filas * columnas; k++ )
       {
-        if( celdas[ k ] != 0 && rand( ) % 100 < 30 )
+        if( celdas[ k ] >= 1 && celdas[ k ] <= 3 && rand( ) % 100 < PLAGA_LETALIDAD )
         {
           celdas[ k ] = 0;
           edad[ k ] = 0;
@@ -456,6 +546,176 @@ class Mundo
     // Evento divino: bendicion. +10% de natalidad durante 10 turnos.
     void bendecir( )
     { bendicion = 10; }
+
+    // ===================================================================
+    // [NUEVO] Desastres naturales. Cada uno devuelve cuantos individuos murieron
+    // (el incendio es distinto: devuelve 1 si prendio, y despues se propaga solo).
+    // ===================================================================
+
+    // Cuantos individuos (de cualquier especie) hay en el tablero
+    int totalIndividuos( ) const
+    { return contarEspecie( 1 ) + contarEspecie( 2 ) + contarEspecie( 3 ); }
+
+    // Convierte una celda en grieta (abismo): mata lo que hubiera y ya nada vive ahi
+    void abrirGrieta( int i, int j )
+    {
+      celdas[ i * columnas + j ] = ABISMO;
+      edad[ i * columnas + j ] = 0;
+    }
+
+    // Terremoto: se abre una grieta que cruza TODO el tablero de lado a lado (vertical u
+    // horizontal) zigzagueando. Es continua (sin huecos en diagonal) y nunca va pegada al
+    // borde (siempre queda tierra a los dos lados), asi que de verdad parte la tierra en dos:
+    // nadie puede reproducirse al otro lado.
+    int terremoto( )
+    {
+      int antes = totalIndividuos( );
+      if( rand( ) % 2 == 0 )                      // Grieta vertical: baja de arriba a abajo
+      {
+        int j = 1 + rand( ) % ( columnas - 2 );   // Columna interior (1 .. columnas-2)
+        for( int i = 0; i < filas; i++ )
+        {
+          abrirGrieta( i, j );
+          j += rand( ) % 3 - 1;                   // Zigzag: -1, 0 o +1
+          if( j < 1 )
+            j = 1;
+          if( j > columnas - 2 )
+            j = columnas - 2;
+          abrirGrieta( i, j );                    // Une el tramo con el siguiente
+        }
+      }
+      else                                        // Grieta horizontal: cruza de izquierda a derecha
+      {
+        int i = 1 + rand( ) % ( filas - 2 );      // Fila interior (1 .. filas-2)
+        for( int j = 0; j < columnas; j++ )
+        {
+          abrirGrieta( i, j );
+          i += rand( ) % 3 - 1;
+          if( i < 1 )
+            i = 1;
+          if( i > filas - 2 )
+            i = filas - 2;
+          abrirGrieta( i, j );
+        }
+      }
+      return antes - totalIndividuos( );
+    }
+
+    // Meteorito: cae en un punto al azar y deja un crater circular donde muere todo.
+    // El radio crece con el tamano del tablero (y varia un poco al azar).
+    int meteorito( )
+    {
+      int antes = totalIndividuos( );
+      int menor = ( filas < columnas ) ? filas : columnas;
+      int radio = menor / 6;
+      if( radio < 1 )
+        radio = 1;
+      radio += rand( ) % 2;
+      int ci = rand( ) % filas;
+      int cj = rand( ) % columnas;
+      for( int i = 0; i < filas; i++ )
+      {
+        for( int j = 0; j < columnas; j++ )
+        {
+          int di = i - ci;
+          int dj = j - cj;
+          int k = i * columnas + j;
+          if( di * di + dj * dj <= radio * radio && celdas[ k ] != ABISMO )
+          {
+            celdas[ k ] = 0;                      // Los individuos y el fuego desaparecen
+            edad[ k ] = 0;
+          }
+        }
+      }
+      return antes - totalIndividuos( );
+    }
+
+    // Incendio: prende fuego a un individuo al azar. Desde ahi se propaga solo, turno a turno
+    // (ver avanzarTurno). Devuelve 1 si prendio o 0 si no habia a quien quemar.
+    int incendio( )
+    {
+      int cuantos = totalIndividuos( );
+      if( cuantos == 0 )
+        return 0;
+      int elegido = rand( ) % cuantos;
+      for( int k = 0; k < filas * columnas; k++ )
+      {
+        if( celdas[ k ] >= 1 && celdas[ k ] <= 3 )
+        {
+          if( elegido == 0 )
+          {
+            celdas[ k ] = FUEGO;
+            edad[ k ] = 0;
+            return 1;
+          }
+          elegido--;
+        }
+      }
+      return 0;
+    }
+
+    // Inundacion: una franja de 1 o 2 filas (o columnas) enteras queda bajo el agua y muere
+    // todo lo que hubiera ahi. El agua tambien apaga el fuego.
+    int inundacion( )
+    {
+      int antes = totalIndividuos( );
+      int ancho = 1 + rand( ) % 2;
+      bool porFilas = ( rand( ) % 2 == 0 );
+      int largo = porFilas ? filas : columnas;
+      int inicio = rand( ) % largo;
+      for( int i = 0; i < filas; i++ )
+      {
+        for( int j = 0; j < columnas; j++ )
+        {
+          int pos = porFilas ? i : j;
+          int k = i * columnas + j;
+          if( pos >= inicio && pos < inicio + ancho && celdas[ k ] != ABISMO )
+          {
+            celdas[ k ] = 0;
+            edad[ k ] = 0;
+          }
+        }
+      }
+      return antes - totalIndividuos( );
+    }
+
+    // Epidemia: golpea a la especie con MAS individuos (si hay empate, a una de ellas al azar):
+    // muere EPIDEMIA_LETALIDAD% de ellos. En 'especie' devuelve a cual golpeo (0 si no habia nadie).
+    int epidemia( int & especie )
+    {
+      int mayor = 0;
+      int empatadas = 0;
+      especie = 0;
+      for( int e = 1; e <= 3; e++ )
+      {
+        int n = contarEspecie( e );
+        if( n > mayor )
+        {
+          mayor = n;
+          especie = e;
+          empatadas = 1;
+        }
+        else if( n == mayor && n > 0 )
+        {
+          empatadas++;
+          if( rand( ) % empatadas == 0 )          // Elige al azar entre las empatadas
+            especie = e;
+        }
+      }
+      if( especie == 0 )
+        return 0;
+      int muertos = 0;
+      for( int k = 0; k < filas * columnas; k++ )
+      {
+        if( celdas[ k ] == especie && rand( ) % 100 < EPIDEMIA_LETALIDAD )
+        {
+          celdas[ k ] = 0;
+          edad[ k ] = 0;
+          muertos++;
+        }
+      }
+      return muertos;
+    }
 
     // Turno, poblacion y genes de cada especie, como texto
     string estadoTexto( ) const
@@ -474,7 +734,7 @@ class Mundo
         s << "  " << colorDe( e, true ) << (char)( 'A' + e - 1 ) << colorReset( )
           << ":  resistencia " << genes[ e ][ 0 ]
           << "   fertilidad " << genes[ e ][ 1 ]
-          << "   fuerza " << genes[ e ][ 2 ] << '\n';
+          << ( e == 3 ? "   camuflaje " : "   fuerza " ) << genes[ e ][ 2 ] << '\n';
       return s.str( );
     }
 
@@ -539,7 +799,7 @@ class Mundo
       for( int k = 0; k < fi * co; k++ )
       {
         int v;
-        if( !( f >> v ) || v < 0 || v > 3 )
+        if( !( f >> v ) || v < 0 || v > FUEGO )
         {
           delete m;
           return NULL;
@@ -1005,24 +1265,75 @@ void editarMundo( Mundo & m, const string & titulo )
     modoCrudo( false );
 }
 
-// Menu de eventos divinos. Devuelve el mensaje con lo que paso ("" si no hizo nada).
+// [NUEVO] "1 individuo" / "5 individuos"
+string individuos( int n )
+{
+  ostringstream r;
+  r << n << ( n == 1 ? " individuo" : " individuos" );
+  return r.str( );
+}
+
+// [NUEVO] Aplica el desastre numero n (1 a 6) y devuelve el mensaje con lo que paso.
+//         1 terremoto, 2 meteorito, 3 incendio, 4 inundacion, 5 epidemia, 6 plaga.
+string aplicarDesastre( Mundo & m, int n )
+{
+  ostringstream r;
+  if( n == 1 )
+    r << "TERREMOTO: la tierra se parte (#). Murieron " << individuos( m.terremoto( ) ) << ".";
+  else if( n == 2 )
+    r << "METEORITO: un crater arrasa una zona. Murieron " << individuos( m.meteorito( ) ) << ".";
+  else if( n == 3 )
+  {
+    if( m.incendio( ) == 1 )
+      r << "INCENDIO: el fuego (*) se propaga turno a turno.";
+    else
+      r << "INCENDIO: no habia a quien quemar.";
+  }
+  else if( n == 4 )
+    r << "INUNDACION: el agua barre una franja. Murieron " << individuos( m.inundacion( ) ) << ".";
+  else if( n == 5 )
+  {
+    int especie;
+    int muertos = m.epidemia( especie );
+    if( especie == 0 )
+      r << "EPIDEMIA: no habia a quien contagiar.";
+    else
+      r << "EPIDEMIA: golpea a la especie " << (char)( 'A' + especie - 1 )
+        << ". Murieron " << individuos( muertos ) << ".";
+  }
+  else
+    r << "PLAGA: murieron " << individuos( m.plaga( ) ) << ".";
+  return r.str( );
+}
+
+// [NUEVO] Un desastre al azar entre los 6 (lo usa el modo "desastres al azar")
+string desastreAlAzar( Mundo & m )
+{
+  return aplicarDesastre( m, 1 + rand( ) % 6 );
+}
+
+// [MODIFICADO] Menu de desastres y eventos divinos (manual). Devuelve el mensaje con lo que
+//              paso ("" si no hizo nada).
 string eventoDivino( Mundo & m )
 {
   ostringstream f;
-  f << "=== EVENTO DIVINO ===" << '\n' << '\n';
-  f << "  1. Plaga (mata ~30% de los individuos al azar)" << '\n';
-  f << "  2. Bendicion (+10% de natalidad durante 10 turnos)" << '\n';
-  f << "  3. Volver" << '\n' << '\n';
+  f << "=== DESASTRES Y EVENTOS DIVINOS ===" << '\n' << '\n';
+  f << "  Desastres:" << '\n';
+  f << "  1. Terremoto   (una grieta parte la tierra de lado a lado)" << '\n';
+  f << "  2. Meteorito   (un crater arrasa una zona)" << '\n';
+  f << "  3. Incendio    (el fuego se propaga entre vecinos)" << '\n';
+  f << "  4. Inundacion  (el agua barre una franja)" << '\n';
+  f << "  5. Epidemia    (golpea a la especie mas numerosa)" << '\n';
+  f << "  6. Plaga       (mata ~" << PLAGA_LETALIDAD << "% de los individuos al azar)" << '\n' << '\n';
+  f << "  Bendicion:" << '\n';
+  f << "  7. Bendicion   (+10% de natalidad durante 10 turnos)" << '\n' << '\n';
+  f << "  8. Volver" << '\n' << '\n';
   f << "  Opcion: ";
   pintar( f.str( ) );
-  int op = leerOpcion( 1, 3 );
-  if( op == 1 )
-  {
-    ostringstream r;
-    r << "La plaga se llevo a " << m.plaga( ) << " individuos.";
-    return r.str( );
-  }
-  if( op == 2 )
+  int op = leerOpcion( 1, 8 );
+  if( op >= 1 && op <= 6 )
+    return aplicarDesastre( m, op );
+  if( op == 7 )
   {
     m.bendecir( );
     return "Una bendicion cae sobre el mundo.";
@@ -1108,16 +1419,26 @@ string textoVelocidad( int nivel, bool pausado )
   return s.str( );
 }
 
+// [NUEVO] Texto del modo de desastres al azar (0 = apagado, 1 = ocasionales, 2 = frecuentes)
+string textoDesastres( int modo )
+{
+  if( modo == 1 )
+    return "Desastres: AL AZAR, ocasionales (~2% por turno) + manuales (opcion 4)";
+  if( modo == 2 )
+    return "Desastres: AL AZAR, frecuentes (~6% por turno) + manuales (opcion 4)";
+  return "Desastres: solo manuales (opcion 4)";
+}
+
 // Pantalla de una partida. La simulacion AVANZA SOLA; el jugador controla la velocidad,
-// pausa, interviene, edita, guarda o sale, y todo se redibuja en el mismo lugar.
-// [MODIFICADO] Ahora la partida TERMINA: gana la ultima especie en pie (cuando antes
-//              compitieron al menos dos) o hay extincion total. Despues se muestra la
-//              pantalla de resultado.
+// pausa, lanza desastres (a mano o al azar), edita, guarda o sale, y todo se redibuja en el
+// mismo lugar. La partida termina cuando gana la ultima especie en pie (cuando antes
+// compitieron al menos dos) o hay extincion total.
 void simular( Mundo & m, const string & nombre )
 {
   int nivel = NIVEL_INICIAL;         // Nivel de velocidad actual (1..NIVELES_VEL)
   bool pausado = false;
-  string mensaje = "";               // Resultado de la ultima accion (plaga, guardado...)
+  int desastresAuto = 0;             // [NUEVO] 0 = solo manuales, 1 = al azar ocasionales, 2 = frecuentes
+  string mensaje = "";               // Resultado de la ultima accion (desastre, guardado...)
   string historial = "";             // Ultimos avisos de evolucion
   bool huboVida = false;             // Alguna vez hubo individuos en esta partida
   bool huboCompetencia = false;      // Alguna vez hubo 2 o mas especies a la vez
@@ -1157,18 +1478,24 @@ void simular( Mundo & m, const string & nombre )
     f << m.tablero( ) << '\n';
     f << m.estadoTexto( ) << '\n';
     f << textoVelocidad( nivel, pausado ) << '\n';
+    f << textoDesastres( desastresAuto ) << '\n';
     if( huboCompetencia )
       f << "Objetivo: que quede una sola especie viva." << '\n';
     else
       f << "Aviso: sin dos especies no hay ganador. Agrega otra en Editar mundo." << '\n';
+    f << "Leyenda: " << colorDe( 0, false ) << "." << colorReset( ) << " vacio   "
+      << colorDe( ABISMO, false ) << "#" << colorReset( ) << " grieta   "
+      << colorDe( FUEGO, false ) << "*" << colorReset( ) << " fuego" << '\n';
     f << '\n';
     f << "  1. Pausar / Reanudar"             << '\n';
     f << "  2. Aumentar velocidad   (+)"      << '\n';
     f << "  3. Disminuir velocidad  (-)"      << '\n';
-    f << "  4. Evento divino"                 << '\n';
-    f << "  5. Editar mundo"                  << '\n';
-    f << "  6. Guardar partida"               << '\n';
-    f << "  7. Volver al menu"                << '\n';
+    f << "  4. Desastres y eventos divinos"   << '\n';
+    f << "  5. Desastres al azar: " << ( desastresAuto == 0 ? "NO" : desastresAuto == 1 ? "OCASIONALES" : "FRECUENTES" )
+      << "  (pulsa para cambiar)" << '\n';
+    f << "  6. Editar mundo"                  << '\n';
+    f << "  7. Guardar partida"               << '\n';
+    f << "  8. Volver al menu"                << '\n';
     f << '\n' << mensaje << '\n';
     f << quitarSaltos( ultimasLineas( historial, 3 ) );
     pintar( f.str( ) );
@@ -1183,6 +1510,12 @@ void simular( Mundo & m, const string & nombre )
     {
       historial += m.avanzarTurno( );
       historial = ultimasLineas( historial, 3 );  // Solo se guardan los ultimos avisos
+      if( desastresAuto > 0 && rand( ) % 100 < ( desastresAuto == 1 ? AUTO_OCASIONAL : AUTO_FRECUENTE ) )
+      {
+        ostringstream a;                          // Desastre al azar
+        a << "[Turno " << m.getTurno( ) << "] " << desastreAlAzar( m );
+        mensaje = a.str( );
+      }
       revisarFin = true;
       continue;
     }
@@ -1203,17 +1536,19 @@ void simular( Mundo & m, const string & nombre )
     else if( t == '4' )
     {
       mensaje = eventoDivino( m );
-      revisarFin = true;                          // Una plaga puede dejar a una sola especie
+      revisarFin = true;                          // Un desastre puede dejar a una sola especie
     }
     else if( t == '5' )
+      desastresAuto = ( desastresAuto + 1 ) % 3;  // NO -> OCASIONALES -> FRECUENTES -> NO
+    else if( t == '6' )
     {
       editarMundo( m, "EDITAR MUNDO: " + nombre );
       huboVida = false;                           // Tras editar, la competencia se vuelve a
       huboCompetencia = false;                    // calcular con el mundo que quedo
     }
-    else if( t == '6' )
-      mensaje = guardarPartida( m, nombre );
     else if( t == '7' )
+      mensaje = guardarPartida( m, nombre );
+    else if( t == '8' )
       dentro = false;                             // Volver al menu principal
   }
   modoCrudo( false );
