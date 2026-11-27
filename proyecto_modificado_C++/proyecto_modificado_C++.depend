@@ -4,3 +4,18 @@
 	<cstdlib>
 	<ctime>
 
+1795743548 source:c:\users\bryan26\desktop\universidad\programacion\avanzada\juego-proyecto\proyecto_modificado_c++\main.cpp
+	<iostream>
+	<cstdlib>
+	<cstdio>
+	<ctime>
+	<limits>
+	<string>
+	<fstream>
+	<sstream>
+	<windows.h>
+	<conio.h>
+	<unistd.h>
+	<termios.h>
+	<sys/select.h>
+
